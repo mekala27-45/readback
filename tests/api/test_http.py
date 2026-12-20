@@ -3,7 +3,9 @@ the final event, both transports answering the same list, the version error, and
 
 from __future__ import annotations
 
+import datetime as dt
 import json
+import time
 from typing import Any
 
 import httpx
@@ -111,6 +113,12 @@ def test_a_client_past_the_hour_is_refused(live: dict[str, Any]) -> None:
         "mcp-method": "tools/list",
         "x-forwarded-for": "203.0.113.77",
     }
+    # The budget counts per clock hour, so 61 calls that straddle the hour land in two windows.
+    # Start them clear of the boundary.
+    now = dt.datetime.now(dt.UTC)
+    to_next_hour = 3600 - (now.minute * 60 + now.second + now.microsecond / 1e6)
+    if to_next_hour < 90:
+        time.sleep(to_next_hour + 1)
     codes = [httpx.post(f"{live['url']}/mcp", json=body, headers=headers).status_code for _ in range(61)]
     assert codes[:60] == [200] * 60 and codes[60] == 429
 
