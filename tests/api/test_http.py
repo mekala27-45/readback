@@ -5,12 +5,16 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import time
+from functools import partial
+from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 import sqlalchemy as sa
+from fastapi.testclient import TestClient
 from mcp import Client
+from readback_api.client_budget import ClientBudget
 from readback_core.statements import STATEMENT
 from readback_mcp_server.server import build_server
 
@@ -105,22 +109,44 @@ def test_an_unsupported_protocol_version_gets_the_version_error(live: dict[str, 
     assert body["error"]["code"] == -32022 and "2026-07-28" in body["error"]["data"]["supported"]
 
 
-def test_a_client_past_the_hour_is_refused(live: dict[str, Any]) -> None:
-    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": META}}
-    headers = {
+def _list_headers(address: str) -> dict[str, str]:
+    return {
         "accept": "application/json, text/event-stream",
         "mcp-protocol-version": "2026-07-28",
         "mcp-method": "tools/list",
-        "x-forwarded-for": "203.0.113.77",
+        "x-forwarded-for": address,
     }
-    # The budget counts per clock hour, so 61 calls that straddle the hour land in two windows.
-    # Start them clear of the boundary.
-    now = dt.datetime.now(dt.UTC)
-    to_next_hour = 3600 - (now.minute * 60 + now.second + now.microsecond / 1e6)
-    if to_next_hour < 90:
-        time.sleep(to_next_hour + 1)
-    codes = [httpx.post(f"{live['url']}/mcp", json=body, headers=headers).status_code for _ in range(61)]
-    assert codes[:60] == [200] * 60 and codes[60] == 429
+
+
+def test_a_forwarded_client_can_list_tools_over_http(live: dict[str, Any]) -> None:
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": META}}
+    response = httpx.post(f"{live['url']}/mcp", json=body, headers=_list_headers("203.0.113.77"))
+    assert response.status_code == 200
+    assert response.json()["result"]["tools"]
+
+
+def test_the_hourly_budget_resets_at_the_utc_boundary(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from readback_api import app
+
+    now = dt.datetime(2026, 10, 23, 14, 59, 59, 999999, tzinfo=dt.UTC)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("READBACK_SQLITE", str(tmp_path / "budget.sqlite"))
+    monkeypatch.setattr(app, "ClientBudget", partial(ClientBudget, clock=lambda: now))
+
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": META}}
+    headers = _list_headers("203.0.113.77")
+    with TestClient(app.create_app()) as client:
+        for _ in range(60):
+            assert client.post("/mcp", json=body, headers=headers).status_code == 200
+        refused = client.post("/mcp", json=body, headers=headers)
+        assert refused.status_code == 429
+        assert "15:00 UTC" in refused.json()["error"]
+        assert client.post("/mcp", json=body, headers=_list_headers("203.0.113.78")).status_code == 200
+
+        now += dt.timedelta(microseconds=1)
+        assert client.post("/mcp", json=body, headers=headers).status_code == 200
 
 
 def test_health_carries_the_revision_the_pick_and_the_statement(live: dict[str, Any]) -> None:
