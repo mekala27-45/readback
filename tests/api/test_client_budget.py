@@ -15,14 +15,27 @@ def test_the_hourly_cap_refuses_the_sixty_first_request() -> None:
 
 
 def test_the_daily_cap_refuses_past_six_hundred_across_hours() -> None:
-    clock = {"t": dt.datetime(2026, 10, 23, 0, 0, tzinfo=dt.UTC)}
-    b = ClientBudget(MemoryCounter(), hourly=10_000, clock=lambda: clock["t"])
-    results = [b.check("198.51.100.1") for _ in range(601)]
-    assert results[599].allowed and not results[600].allowed
+    now = dt.datetime(2026, 10, 23, 13, tzinfo=dt.UTC)
+    b = ClientBudget(MemoryCounter(), clock=lambda: now)
+    for hour in range(10):
+        for request in range(60):
+            decision = b.check("198.51.100.1")
+            assert decision.allowed
+            assert decision.hour_used == request + 1
+            assert decision.day_used == hour * 60 + request + 1
+        now += dt.timedelta(hours=1)
+
+    refused = b.check("198.51.100.1")
+    assert not refused.allowed and "midnight UTC" in refused.message
+    assert (refused.hour_used, refused.day_used) == (1, 601)
+    now += dt.timedelta(hours=1)
+    reset = b.check("198.51.100.1")
+    assert reset.allowed and (reset.hour_used, reset.day_used) == (1, 1)
 
 
 def test_clients_are_counted_apart_and_never_stored_by_address() -> None:
-    b = ClientBudget(MemoryCounter(), hourly=1)
+    now = dt.datetime(2026, 10, 23, 14, 5, tzinfo=dt.UTC)
+    b = ClientBudget(MemoryCounter(), hourly=1, clock=lambda: now)
     assert b.check("a").allowed and b.check("b").allowed and not b.check("a").allowed
     assert "198.51" not in client_key("198.51.100.1") and len(client_key("x")) == 32
 
